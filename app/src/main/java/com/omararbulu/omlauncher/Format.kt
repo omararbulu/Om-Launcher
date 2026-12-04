@@ -65,6 +65,22 @@ object Fmt {
         }
     }
 
+    /** "viernes 4 dic". */
+    fun dayMonth(d: LocalDate) = "${dayLong(d)} ${d.dayOfMonth} ${months[d.monthValue - 1]}"
+
+    /** "Hoy 12:05", "Ayer 19:30", "mié 2 dic 10:15". */
+    fun stamp(ms: Long, now: LocalDateTime, is24: Boolean): String {
+        val t = LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(ms), java.time.ZoneId.systemDefault())
+        val d = t.toLocalDate()
+        val today = now.toLocalDate()
+        val prefix = when (d) {
+            today -> "Hoy"
+            today.minusDays(1) -> "Ayer"
+            else -> "${dayShort(d)} ${d.dayOfMonth} ${months[d.monthValue - 1]}"
+        }
+        return "$prefix ${time(t, is24)}"
+    }
+
     fun mmss(ms: Long): String {
         val s = ms / 1000
         return "%d:%02d".format(s / 60, s % 60)

@@ -4,7 +4,11 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,10 +20,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalTextStyle
@@ -34,6 +40,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -49,8 +56,10 @@ class HomeActions(
     val expandNotifications: () -> Unit,
     val openAgenda: () -> Unit,
     val screenTimeClick: () -> Unit,
-    val micDown: () -> Boolean,
-    val micUp: () -> Unit,
+    val plusTap: () -> Unit,
+    val recordStart: () -> Boolean,
+    val recordCancelling: (Boolean) -> Unit,
+    val recordEnd: (discard: Boolean) -> Unit,
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -67,6 +76,7 @@ fun HomeScreen(
     is24: Boolean,
     screenTime: Long?,
     nextEvent: CalEvent?,
+    inboxCount: Int,
     actions: HomeActions,
 ) {
     val act by rememberUpdatedState(actions)
@@ -201,28 +211,78 @@ fun HomeScreen(
 
             Spacer(Modifier.weight(1f))
 
-            // Puntos de página y micrófono flotante
+            // Puntos de página y botón + de la Bandeja
             Box(Modifier.fillMaxWidth().height(64.dp)) {
                 PageDots(active = 0, color = Color.White, modifier = Modifier.align(Alignment.Center))
                 Box(
                     Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 24.dp)
-                        .size(56.dp)
-                        .shadow(6.dp, CircleShape)
-                        .clip(CircleShape)
-                        .background(accent)
-                        .pointerInput(Unit) {
-                            detectTapGestures(onPress = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val started = act.micDown()
-                                tryAwaitRelease()
-                                if (started) act.micUp()
-                            })
-                        },
-                    contentAlignment = Alignment.Center,
+                        .size(56.dp),
                 ) {
-                    MicIcon(micInk, Modifier.size(24.dp))
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .shadow(6.dp, CircleShape)
+                            .clip(CircleShape)
+                            .background(accent)
+                            .pointerInput(Unit) {
+                                val discardPx = 96.dp.toPx()
+                                awaitEachGesture {
+                                    val down = awaitFirstDown()
+                                    down.consume()
+                                    var tapped = false
+                                    var aborted = false
+                                    withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                        val up = waitForUpOrCancellation()
+                                        if (up == null) aborted = true else { up.consume(); tapped = true }
+                                    }
+                                    if (tapped) {
+                                        act.plusTap()
+                                        return@awaitEachGesture
+                                    }
+                                    if (aborted) return@awaitEachGesture
+                                    // Mantener presionado: grabar nota de voz
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val started = act.recordStart()
+                                    var dx = 0f
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (change.changedToUpIgnoreConsumed()) {
+                                            change.consume()
+                                            break
+                                        }
+                                        dx = change.position.x - down.position.x
+                                        if (started) act.recordCancelling(dx < -discardPx)
+                                        change.consume()
+                                    }
+                                    if (started) act.recordEnd(dx < -discardPx)
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PlusIcon(micInk, Modifier.size(26.dp))
+                    }
+                    if (inboxCount > 0) {
+                        Box(
+                            Modifier
+                                .align(Alignment.TopEnd)
+                                .offset(x = 4.dp, y = (-4).dp)
+                                .heightIn(min = 22.dp)
+                                .widthIn(min = 22.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(Charcoal)
+                                .border(2.dp, accent, RoundedCornerShape(11.dp))
+                                .padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (inboxCount > 99) "99+" else inboxCount.toString(),
+                                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -248,9 +308,9 @@ fun HomeScreen(
 }
 
 @Composable
-fun PageDots(active: Int, color: Color, modifier: Modifier = Modifier) {
+fun PageDots(active: Int, color: Color, modifier: Modifier = Modifier, count: Int = 4) {
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        repeat(2) { i ->
+        repeat(count) { i ->
             Box(
                 Modifier.size(6.dp).clip(CircleShape)
                     .background(if (i == active) color else color.copy(alpha = 0.45f)),

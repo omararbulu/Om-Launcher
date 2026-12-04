@@ -2,7 +2,7 @@ name: Compilar APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2]
   workflow_dispatch:
 
 permissions:
@@ -27,13 +27,14 @@ jobs:
           ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Nombrar el APK
-        run: cp app/build/outputs/apk/release/app-release.apk "OmLauncher-1.${{ github.run_number }}.apk"
+        run: cp app/build/outputs/apk/release/app-release.apk "OmLauncher-2.${{ github.run_number }}.apk"
 
       - name: Publicar versión
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.${{ github.run_number }}
-          name: Om Launcher 1.${{ github.run_number }}
+          tag_name: v2.${{ github.run_number }}
+          name: Om Launcher 2.${{ github.run_number }}
           body: "Descarga el archivo .apk desde el teléfono e instálalo encima de la versión anterior."
-          files: OmLauncher-1.${{ github.run_number }}.apk
+          files: OmLauncher-2.${{ github.run_number }}.apk
           make_latest: true

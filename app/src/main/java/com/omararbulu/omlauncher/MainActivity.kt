@@ -68,7 +68,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
     private lateinit var apps: AppsRepo
     private lateinit var widgets: WidgetHub
-    private lateinit var voice: VoiceController
+    private lateinit var inbox: InboxStore
+    private lateinit var recorder: VoiceRecorder
+    private lateinit var player: InboxPlayer
+    private lateinit var habits: HabitStore
 
     private val homePresses = mutableIntStateOf(0)
     private val resumes = mutableIntStateOf(0)
@@ -80,7 +83,10 @@ class MainActivity : ComponentActivity() {
         prefs = Prefs(this)
         apps = AppsRepo(this)
         widgets = WidgetHub(this, prefs)
-        voice = VoiceController(this)
+        inbox = InboxStore(this)
+        recorder = VoiceRecorder(this)
+        player = InboxPlayer()
+        habits = HabitStore(this)
         BuildConfigInfo.version = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName ?: ""
         }.getOrDefault("")
@@ -103,7 +109,10 @@ class MainActivity : ComponentActivity() {
                 prefs = prefs,
                 apps = apps,
                 widgets = widgets,
-                voice = voice,
+                inbox = inbox,
+                recorder = recorder,
+                player = player,
+                habits = habits,
                 homePresses = homePresses.intValue,
                 resumes = resumes.intValue,
             )
@@ -123,6 +132,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         widgets.stop()
+        player.stop()
+        recorder.stop(discard = true)
     }
 
     override fun onResume() {
@@ -131,7 +142,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        voice.destroy()
+        player.stop()
+        recorder.stop(discard = true)
         apps.dispose()
         super.onDestroy()
     }
@@ -147,7 +159,10 @@ fun OmApp(
     prefs: Prefs,
     apps: AppsRepo,
     widgets: WidgetHub,
-    voice: VoiceController,
+    inbox: InboxStore,
+    recorder: VoiceRecorder,
+    player: InboxPlayer,
+    habits: HabitStore,
     homePresses: Int,
     resumes: Int,
 ) {
@@ -199,6 +214,7 @@ fun OmApp(
         events = withContext(Dispatchers.IO) { CalendarSource.load(context) }
     }
     val nextEvent = remember(events, now) { CalendarSource.next(events, now) }
+    LaunchedEffect(now.toLocalDate()) { habits.ensureDay(now.toLocalDate()) }
 
     // Permisos y resultados
     val calendarPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -229,7 +245,8 @@ fun OmApp(
     val accent = if (prefs.landscape) scene.accent else Color(0xFFF2BFA2)
 
     // Estado de pantallas
-    val pagerState = rememberPagerState(pageCount = { 2 })
+    val pagerState = rememberPagerState(pageCount = { 4 })
+    var captureOpen by remember { mutableStateOf(false) }
     var drawerOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var pickDockSlot by remember { mutableIntStateOf(-1) }
@@ -241,18 +258,19 @@ fun OmApp(
             drawerOpen = false
             settingsOpen = false
             pickDockSlot = -1
-            if (voice.state != VoiceState.Listening) voice.discard()
+            captureOpen = false
+            player.stop()
             pagerState.animateScrollToPage(0)
         }
     }
 
-    BackHandler(enabled = pagerState.currentPage == 1) { scope.launch { pagerState.animateScrollToPage(0) } }
+    BackHandler(enabled = pagerState.currentPage != 0) { scope.launch { pagerState.animateScrollToPage(0) } }
     BackHandler(enabled = drawerOpen) { drawerOpen = false; pickDockSlot = -1 }
-    BackHandler(enabled = voice.state == VoiceState.Ready) { voice.discard() }
+    LaunchedEffect(pagerState.currentPage) { if (pagerState.currentPage != 2) player.stop() }
 
     // Íconos de la barra de estado según el fondo
     val view = LocalView.current
-    val overPaper = drawerOpen || pagerState.currentPage == 1
+    val overPaper = drawerOpen || pagerState.currentPage != 0
     val lightIcons = if (overPaper) paper.ink.light else ink.light
     LaunchedEffect(lightIcons, overPaper) {
         WindowCompat.getInsetsController(activity.window, view).apply {
@@ -266,7 +284,11 @@ fun OmApp(
             Box(Modifier.fillMaxSize()) {
                 if (prefs.landscape) Landscape(scene, Modifier.fillMaxSize())
 
-                HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                    userScrollEnabled = !recorder.recording,
+                ) { page ->
                     if (page == 0) {
                         HomeScreen(
                             prefs = prefs,
@@ -280,6 +302,7 @@ fun OmApp(
                             is24 = is24,
                             screenTime = screenTime,
                             nextEvent = nextEvent,
+                            inboxCount = inbox.items.size,
                             actions = HomeActions(
                                 openApp = { apps.launch(it) },
                                 openDrawer = { drawerOpen = true },
@@ -290,19 +313,23 @@ fun OmApp(
                                     if (permissions.usage) ScreenTime.openWellbeing(context)
                                     else SystemActions.openUsageAccess(context)
                                 },
-                                micDown = {
+                                plusTap = { captureOpen = true },
+                                recordStart = {
                                     if (granted(context, Manifest.permission.RECORD_AUDIO)) {
-                                        voice.start()
-                                        true
+                                        player.stop()
+                                        recorder.start(inbox.dir)
                                     } else {
                                         micPermission.launch(Manifest.permission.RECORD_AUDIO)
                                         false
                                     }
                                 },
-                                micUp = { voice.release() },
+                                recordCancelling = { recorder.cancelling = it },
+                                recordEnd = { discard ->
+                                    recorder.stop(discard)?.let { (file, duration) -> inbox.addAudio(file, duration) }
+                                },
                             ),
                         )
-                    } else {
+                    } else if (page == 1) {
                         AgendaScreen(
                             paper = paper,
                             now = now,
@@ -316,6 +343,17 @@ fun OmApp(
                             onAddWidget = { pickingWidget = true },
                             onRemoveWidget = { widgets.remove(it) },
                         )
+                    } else if (page == 2) {
+                        InboxScreen(
+                            paper = paper,
+                            now = now,
+                            is24 = is24,
+                            store = inbox,
+                            player = player,
+                            onCapture = { captureOpen = true },
+                        )
+                    } else {
+                        HabitsScreen(paper = paper, now = now, store = habits)
                     }
                 }
 
@@ -344,7 +382,11 @@ fun OmApp(
                     )
                 }
 
-                VoiceOverlay(voice) { text -> SystemActions.sendToClaude(context, text) }
+                RecordOverlay(recorder)
+
+                if (captureOpen) {
+                    CaptureSheet(onSave = { inbox.addText(it) }, onClose = { captureOpen = false })
+                }
 
                 if (settingsOpen) {
                     SettingsSheet(
